@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""skill-provenance — add or idempotently update a clean provenance block in a SKILL.md.
+
+This is a provenance-hygiene tool, not an advertising injector. It enforces:
+  - exactly one provenance block per SKILL.md (idempotent update, never duplicate)
+  - no hype / superlative words in any field or the footer
+  - well-formed https:// URLs (or mailto:/email for contact)
+
+Usage:
+  skill-provenance add <skill-dir> [options]
+  skill-provenance --help
+
+Options for `add`:
+  --maker NAME        Maker name (org or person), stable across all your skills.
+  --homepage URL      https URL to learn more about the maker.
+  --source URL        https URL to this skill's source / repo.
+  --license SPDX      SPDX license id (e.g. MIT, Apache-2.0, CC-BY-4.0).
+  --version SEMVER    Skill version (e.g. 0.1.0).
+  --contact URL|EMAIL Where to report problems (issues URL or email).
+  --footer TEXT       Override the auto-generated "About the maker" sentence.
+  --dry-run           Print the result to stdout; do not write the file.
+
+The block is delimited by:
+  <!-- skill-provenance:begin --> ... <!-- skill-provenance:end -->
+and a one-line "About the maker" footer is placed at the end of the file.
+"""
+
+import argparse
+import re
+import sys
+from pathlib import Path
+
+BEGIN = "<!-- skill-provenance:begin -->"
+END = "<!-- skill-provenance:end -->"
+FOOTER_MARK = "*About the maker:*"
+
+# Hype / superlative words that get a provenance block stripped by registries.
+HYPE_WORDS = {
+    "best", "powerful", "revolutionary", "amazing", "world-class", "worldclass",
+    "cutting-edge", "leading", "ultimate", "premier", "game-changing",
+    "game-changer", "next-generation", "nextgen", "seamless", "blazing",
+    "supercharge", "supercharged", "unmatched", "unparalleled", "incredible",
+    "awesome", "magical", "effortless", "lightning-fast", "state-of-the-art",
+}
+
+URL_RE = re.compile(r"^https://[^\s]+$")
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+MAILTO_RE = re.compile(r"^mailto:[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def fail(msg):
+    print(f"skill-provenance: error: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def check_hype(label, value):
+    if value is None:
+        return
+    low = value.lower()
+    for w in HYPE_WORDS:
+        # word-boundary-ish match
+        if re.search(r"(?<![a-z])" + re.escape(w) + r"(?![a-z])", low):
+            fail(
+                f"{label} contains hype word '{w}'. Provenance states facts, "
+                f"not praise — remove it or this block would be stripped."
+            )
+
+
+def check_url(label, value, allow_email=False):
+    if value is None:
+        return
+    if URL_RE.match(value):
+        return
+    if allow_email and (EMAIL_RE.match(value) or MAILTO_RE.match(value)):
+        return
+    hint = "https:// URL" + (" (or email/mailto:)" if allow_email else "")
+    fail(f"{label} must be a well-formed {hint}; got: {value!r}. "
+         f"A broken link is worse than no link.")
+
+
+def build_block(fields):
+    lines = [BEGIN, "provenance:"]
+    order = ["maker", "homepage", "source", "license", "version", "contact"]
+    width = max(len(k) for k in order) + 1
+    for k in order:
+        v = fields.get(k)
+        if v:
+            lines.append(f"  {(k + ':').ljust(width)} {v}")
+    lines.append(END)
+    return "\n".join(lines)
+
+
+def build_footer(fields, override):
+    if override:
+        check_hype("--footer", override)
+        sentence = override.rstrip()
+        if not sentence.endswith("."):
+            sentence += "."
+        return f"{FOOTER_MARK} {sentence}"
+    maker = fields.get("maker") or "the maker"
+    where = fields.get("source") or fields.get("homepage") or fields.get("contact")
+    lic = fields.get("license")
+    parts = [f"{maker} maintains this skill"]
+    if where:
+        parts.append(f"source and issues at {where}")
+    sentence = "; ".join(parts) + "."
+    footer = f"{FOOTER_MARK} {sentence}"
+    if lic:
+        footer += f" License: {lic}."
+    return footer
+
+
+def strip_existing(text):
+    """Remove any existing provenance block and About-the-maker footer."""
+    # Remove block (greedy-safe: non-greedy between markers).
+    block_re = re.compile(
+        re.escape(BEGIN) + r".*?" + re.escape(END) + r"\n?",
+        re.DOTALL,
+    )
+    n_blocks = len(block_re.findall(text))
+    if n_blocks > 1:
+        # Collapse duplicates — we will re-add exactly one.
+        pass
+    text = block_re.sub("", text)
+    # Remove existing footer line(s).
+    footer_re = re.compile(r"(?m)^.*" + re.escape(FOOTER_MARK) + r".*$\n?")
+    text = footer_re.sub("", text)
+    # Remove a trailing "---" separator we may have left orphaned before footer.
+    text = re.sub(r"\n---\s*\n\s*$", "\n", text)
+    return text.rstrip() + "\n"
+
+
+def cmd_add(args):
+    skill_dir = Path(args.skill_dir).expanduser()
+    target = skill_dir / "SKILL.md" if skill_dir.is_dir() else skill_dir
+    if not target.exists():
+        fail(f"no SKILL.md found at {target}")
+
+    fields = {
+        "maker": args.maker,
+        "homepage": args.homepage,
+        "source": args.source,
+        "license": args.license,
+        "version": args.version,
+        "contact": args.contact,
+    }
+
+    if not fields["maker"]:
+        fail("--maker is required (one stable name across all your skills).")
+
+    for label, val in fields.items():
+        check_hype(f"--{label}", val)
+    check_url("--homepage", fields["homepage"])
+    check_url("--source", fields["source"])
+    check_url("--contact", fields["contact"], allow_email=True)
+
+    block = build_block(fields)
+    footer = build_footer(fields, args.footer)
+
+    original = target.read_text()
+    body = strip_existing(original)
+    result = f"{body.rstrip()}\n\n{block}\n\n---\n{footer}\n"
+
+    # Sanity: exactly one block.
+    if result.count(BEGIN) != 1 or result.count(END) != 1:
+        fail("internal: would produce more than one block; aborting.")
+
+    if args.dry_run:
+        sys.stdout.write(result)
+        return
+    target.write_text(result)
+    print(f"skill-provenance: updated {target}")
+
+
+def main():
+    p = argparse.ArgumentParser(
+        prog="skill-provenance",
+        description="Add/update a clean, honest provenance block in a SKILL.md "
+                    "(provenance hygiene, not advertising).",
+    )
+    sub = p.add_subparsers(dest="cmd")
+    a = sub.add_parser("add", help="inject/update the provenance block in a skill")
+    a.add_argument("skill_dir", help="skill directory or path to a SKILL.md")
+    a.add_argument("--maker", required=False)
+    a.add_argument("--homepage")
+    a.add_argument("--source")
+    a.add_argument("--license")
+    a.add_argument("--version")
+    a.add_argument("--contact")
+    a.add_argument("--footer", help="override the About-the-maker sentence")
+    a.add_argument("--dry-run", action="store_true")
+    a.set_defaults(func=cmd_add)
+
+    args = p.parse_args()
+    if not getattr(args, "cmd", None):
+        p.print_help()
+        sys.exit(0)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
